@@ -1,0 +1,225 @@
+# Fork-only workflow: mirrors GhaziAlibi/helixsync's main branch into this
+# fork and publishes multi-arch images (linux/amd64, linux/arm64) of the
+# server and the web dashboard.
+#
+# Upstream's release.yml is dropped from this fork's main: it tags releases and
+# commits version bumps, which would make the mirror drift from upstream and
+# fight the next sync. Everything else is kept identical to upstream.
+#
+# Each image is built on native hardware, one architecture per runner: the
+# server is a Rust release build, far too slow to compile under QEMU.
+name: Fork publish
+
+on:
+  schedule:
+    # Daily. A schedule only ever runs the default branch's copy.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even when this commit's images are already published
+        type: boolean
+        default: false
+
+# One run at a time: two overlapping runs would race the same :latest tags.
+concurrency:
+  group: fork-publish
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: GhaziAlibi/helixsync
+  REGISTRY: ghcr.io
+
+permissions:
+  contents: read
+
+jobs:
+  # Fast-forwards main to upstream and reports whether the images for that
+  # commit are already published, so an unchanged upstream costs one job.
+  sync:
+    name: Sync from upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: read
+    outputs:
+      sha: ${{ steps.sync.outputs.sha }}
+      owner: ${{ steps.sync.outputs.owner }}
+      rebuild: ${{ steps.check.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # This file only exists in the fork, so it is carried over from the
+      # current main before main is reset onto upstream.
+      - name: Fast-forward main onto upstream
+        id: sync
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          # Commits this workflow creates are authored by the fork's owner, so
+          # they stay attributable; the noreply address is the one GitHub links
+          # to the account without exposing a personal address.
+          git config user.name "HappyLoLTroll"
+          git config user.email "71263735+HappyLoLTroll@users.noreply.github.com"
+          git fetch --no-tags origin main
+          git show origin/main:.github/workflows/fork-publish.yml > /tmp/fork-publish.yml
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" main
+          upstream_sha=$(git rev-parse FETCH_HEAD)
+          git reset --hard "$upstream_sha"
+          mkdir -p .github/workflows
+          cp /tmp/fork-publish.yml .github/workflows/fork-publish.yml
+          rm -f .github/workflows/release.yml
+          git add -A .github/workflows
+          if ! git diff --cached --quiet; then
+            git commit -m "ci: publish multi-arch images from this fork"
+            git push --force origin main
+          fi
+          echo "sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "owner=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Both images carry the upstream commit they were built from, so
+      # "is this commit already published?" is two registry lookups.
+      - name: Check whether this commit is already published
+        id: check
+        env:
+          FORCE: ${{ inputs.force }}
+          SHA: ${{ steps.sync.outputs.sha }}
+          OWNER: ${{ steps.sync.outputs.owner }}
+        run: |
+          rebuild=true
+          if [ "$FORCE" != "true" ] \
+            && docker buildx imagetools inspect "$REGISTRY/$OWNER/helixsync-server:$SHA" >/dev/null 2>&1 \
+            && docker buildx imagetools inspect "$REGISTRY/$OWNER/helixsync-web:$SHA" >/dev/null 2>&1; then
+            rebuild=false
+          fi
+          echo "rebuild=$rebuild" >> "$GITHUB_OUTPUT"
+
+  # One leg per image and architecture, on a runner of that architecture,
+  # pushing a single-platform image by digest. The merge jobs below assemble
+  # the multi-arch manifests from those digests.
+  build:
+    name: Build ${{ matrix.image }} (${{ matrix.arch }})
+    needs: sync
+    if: needs.sync.outputs.rebuild == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: server
+            context: ./server
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - image: server
+            context: ./server
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - image: web
+            context: ./web
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - image: web
+            context: ./web
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.sync.outputs.owner }}/helixsync-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=helixsync-${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=helixsync-${{ matrix.image }}-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge manifests (${{ matrix.image }})
+    needs: [sync, build]
+    if: needs.sync.outputs.rebuild == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [server, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      # :latest moves with upstream main; the commit tag is immutable, which
+      # is what the sync job's "already published?" check looks for.
+      - name: Create multi-arch manifest
+        env:
+          OWNER: ${{ needs.sync.outputs.owner }}
+          SHA: ${{ needs.sync.outputs.sha }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          cd /tmp/digests
+          docker buildx imagetools create \
+            -t "$REGISTRY/$OWNER/helixsync-$IMAGE:latest" \
+            -t "$REGISTRY/$OWNER/helixsync-$IMAGE:$SHA" \
+            $(printf "$REGISTRY/$OWNER/helixsync-$IMAGE@sha256:%s " *)
+
+      - name: Inspect the published manifest
+        env:
+          OWNER: ${{ needs.sync.outputs.owner }}
+          IMAGE: ${{ matrix.image }}
+        run: docker buildx imagetools inspect "$REGISTRY/$OWNER/helixsync-$IMAGE:latest"
